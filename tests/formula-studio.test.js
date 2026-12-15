@@ -1862,6 +1862,92 @@
     pdDone();
   });
 
+  // ---- ข้ามการดึงเต็มเมื่อรอบ idle และเซิร์ฟเวอร์ไม่เปลี่ยน ----
+  async function smartPullHarness(fn){
+    reset(); records=[]; chats=[]; activities=[];
+    authSession = {access_token:'synthetic-member-token',user:{id:'synthetic-user'}};
+    authMembership = {name:'Admin Owner',role:'admin',active:true};
+    currentUser = 'Admin Owner'; userList = [{name:'Admin Owner',role:'admin',pass:null}];
+    sbSnap={records:{},chats:{},users:{},acts:{},counter:0};
+    const realFetch=window.fetch; const calls=[]; const state={ver:'v1',failProbe:false,failFull:false};
+    window.fetch=async function(url){
+      const u=String(url); calls.push(u);
+      const probe=/updated_at|select=uid,ts/.test(u);
+      if(probe && state.failProbe) throw new Error('synthetic probe failure');
+      if(probe) return window.__mockResponse(200,[{id:'A1',updated_at:state.ver}]);
+      if(state.failFull && /select=id,data/.test(u)) throw new Error('synthetic full pull failure');
+      return window.__mockResponse(200,[]);
+    };
+    const full=()=>calls.filter(u=>/select=id,data/.test(u)).length;
+    const probes=()=>calls.filter(u=>/select=id,updated_at/.test(u)).length;
+    try{ sbProbeLast=null; sbIdleSkips=0; await fn({calls,state,full,probes}); }
+    finally{ window.fetch=realFetch; sbIdleOnly=false; sbProbeLast=null; sbIdleSkips=0; }
+  }
+  test('idle poll skips the full pull when the server fingerprint is unchanged', async function(){
+    await smartPullHarness(async function(h){
+      sbIdleOnly=true;
+      await sbPullSmart(false); equal(h.full(),1,'first idle round must pull fully');
+      await sbPullSmart(false); await sbPullSmart(false);
+      equal(h.full(),1,'unchanged server still triggered a full pull');
+      equal(h.probes(),3,'each idle round should probe once');
+    });
+  });
+  test('idle poll pulls fully again as soon as the server fingerprint changes', async function(){
+    await smartPullHarness(async function(h){
+      sbIdleOnly=true;
+      await sbPullSmart(false); await sbPullSmart(false);
+      h.state.ver='v2'; await sbPullSmart(false);
+      equal(h.full(),2,'a changed server did not trigger a full pull');
+    });
+  });
+  test('user-triggered cycles and local pushes always pull fully without probing', async function(){
+    await smartPullHarness(async function(h){
+      sbIdleOnly=false; await sbPullSmart(false); await sbPullSmart(false);
+      equal(h.full(),2,'user cycle skipped the pull'); equal(h.probes(),0,'user cycle probed');
+      sbIdleOnly=true; await sbPullSmart(true);
+      equal(h.full(),3,'a cycle that pushed must pull fully'); equal(h.probes(),0,'pushed cycle probed');
+    });
+  });
+  test('a full pull is forced after SB_FULL_EVERY skipped idle rounds', async function(){
+    await smartPullHarness(async function(h){
+      sbIdleOnly=true; await sbPullSmart(false);
+      for(let i=0;i<SB_FULL_EVERY;i++) await sbPullSmart(false);
+      equal(h.full(),1,'skipped too early');
+      await sbPullSmart(false); equal(h.full(),2,'safety-net full pull did not happen');
+    });
+  });
+  test('a failed probe falls back to the full pull', async function(){
+    await smartPullHarness(async function(h){
+      sbIdleOnly=true; await sbPullSmart(false);
+      h.state.failProbe=true; await sbPullSmart(false);
+      equal(h.full(),2,'probe failure skipped the pull');
+    });
+  });
+
+  test('a failed full pull is never followed by a skipped round', async function(){
+    await smartPullHarness(async function(h){
+      sbIdleOnly=true; await sbPullSmart(false);
+      h.state.ver='v2'; h.state.failFull=true;
+      let threw=false; try{ await sbPullSmart(false); }catch(e){ threw=true; }
+      assert(threw,'the failed full pull did not surface its error');
+      h.state.failFull=false; const before=h.full();
+      await sbPullSmart(false);
+      equal(h.full(),before+1,'the round after a failed full pull was skipped');
+    });
+  });
+  test('a failed sync cycle forces the next idle round to pull fully', async function(){
+    await smartPullHarness(async function(h){
+      await sbCycle({idle:true});
+      await sbCycle({idle:true});
+      const settled=h.full();
+      const oldPush=sbPush; sbPush=async function(){ throw new Error('synthetic push failure'); };
+      try{ await sbCycle({idle:true}); } finally { sbPush=oldPush; }
+      assert(sbErr,'the failed cycle did not record an error');
+      await sbCycle({idle:true});
+      equal(h.full(),settled+1,'the idle round after a failed cycle skipped the full pull');
+      equal(sbErr,'','recovery did not clear the error');
+    });
+  });
   async function run(){
     const results = [];
     for(const item of tests){
