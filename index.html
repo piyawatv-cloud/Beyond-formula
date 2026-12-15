@@ -6938,12 +6938,22 @@ function sbDeadline(){
   timeout.catch(()=>{});       // กัน unhandled rejection เมื่อคำขอจบก่อน
   return {ctrl:ctrl, within:p=>Promise.race([p, timeout]), clear:()=>clearTimeout(timer)};
 }
+// ตัววัดความเร็ว (เก็บในเครื่องเท่านั้น ไม่ส่งออกไปไหน): เปิดดูได้ที่ window.__sbPerf ในคอนโซล
+const sbPerf = window.__sbPerf = { calls:[], pulls:0, skipped:0 };
+function sbPerfNote(path, ms, ok){
+  const name = String(path).split('?')[0];   // ไม่เก็บค่าที่อยู่หลัง ? เพื่อไม่ให้มีข้อมูลธุรกิจติดมา
+  sbPerf.calls.push({t:Date.now(), name, ms:Math.round(ms), ok});
+  if(sbPerf.calls.length > 100) sbPerf.calls.shift();
+}
 async function sbReq(path, opt){
   const o = opt || {};
   const dl = sbDeadline();
+  const t0 = performance.now();
+  let ok = false;
   try{
-    return await sbReqInner(path, o, dl.ctrl, dl.within);
-  }finally{ dl.clear(); }
+    const r = await sbReqInner(path, o, dl.ctrl, dl.within);
+    ok = true; return r;
+  }finally{ dl.clear(); sbPerfNote(path, performance.now()-t0, ok); }
 }
 async function sbReqInner(path, o, ctrl, within){
   const res = await within(fetch(sbBase() + '/rest/v1/' + path, {
@@ -7021,6 +7031,36 @@ async function sbPull(){
     counter: (function(){ const m=(met||[]).find(x=>x.key==='reccounter'); return m ? Number(m.value)||0 : null; })(),
     empty:   !(rec||[]).length && !(cht||[]).length && !(usr||[]).length && !(act||[]).length
   };
+}
+
+// ---------- ตรวจแบบเบา: มีอะไรเปลี่ยนบนเซิร์ฟเวอร์ไหม ก่อนดึงทั้งชุด ----------
+// ขอเฉพาะรหัสกับเวลาแก้ไข (เล็กกว่าข้อมูลจริงมาก) ถ้าเหมือนรอบก่อนทุกตัวก็ข้ามการดึงเต็ม
+// ทุก ๆ SB_FULL_EVERY รอบจะดึงเต็มหนึ่งครั้งเสมอ เผื่อกรณีที่ตรวจแบบเบาพลาด
+const SB_FULL_EVERY = 12;
+let sbIdleOnly = false, sbIdleSkips = 0, sbProbeLast = null;
+async function sbProbe(){
+  const [rec, cht, usr, met, act] = await Promise.all([
+    sbReq('fs_records?select=id,updated_at&order=id'),
+    sbReq('fs_chats?select=job_id,updated_at&order=job_id'),
+    sbReq('fs_users?select=name,updated_at&order=name'),
+    sbReq('fs_meta?select=key,updated_at&order=key'),
+    sbReq('fs_activities?select=uid,ts&order=ts.desc&limit=1')
+  ]);
+  return JSON.stringify([rec, cht, usr, met, act]);
+}
+async function sbPullSmart(pushed){
+  if(!sbIdleOnly || pushed || sbIdleSkips >= SB_FULL_EVERY){
+    sbProbeLast = null; sbIdleSkips = 0; sbPerf.pulls++;
+    return sbApply(await sbPull());
+  }
+  let fp = null;
+  try{ fp = await sbProbe(); }catch(err){ fp = null; }
+  if(fp !== null && fp === sbProbeLast){ sbIdleSkips++; sbPerf.skipped++; return false; }
+  // จำผลตรวจไว้หลังดึงเต็มสำเร็จเท่านั้น: ถ้าดึงเต็มล้ม รอบหน้าต้องไม่ถูกข้าม
+  sbIdleSkips = 0; sbProbeLast = null; sbPerf.pulls++;
+  const changed = sbApply(await sbPull());
+  sbProbeLast = fp;
+  return changed;
 }
 
 function sbMap(list,key){
@@ -7333,9 +7373,11 @@ let sbCycleStartedAt = 0;
 let sbCycleMaxMs = 120000;   // รอบที่ค้างนานกว่านี้ถูกทิ้ง เพื่อไม่ให้ sbCycleRunning=true ค้างตลอดไป
 // คืน promise ที่จบเมื่อรอบซิงก์ที่ครอบคลุมคำขอนี้จบ · ถ้ามีรอบกำลังวิ่งอยู่ จะจำคำขอไว้แล้วรันซ้ำอีกหนึ่งรอบ
 // (เดิมคำขอที่มาตอนรอบอื่นวิ่งอยู่ถูกทิ้ง จนกว่าจะถึงรอบ poll 5 วินาที)
-function sbCycle(){
+function sbCycle(opt){
   if(!sbOn() || !authSession) return Promise.resolve();
-  if(sbCycleRunning && Date.now()-sbCycleStartedAt <= sbCycleMaxMs){ sbCycleAgain = true; return sbCyclePromise; }
+  const idle = !!(opt && opt.idle === true);   // true เฉพาะรอบที่มาจากตัวจับเวลา poll (ผู้ใช้ไม่ได้สั่งเอง)
+  if(sbCycleRunning && Date.now()-sbCycleStartedAt <= sbCycleMaxMs){ if(!idle) sbIdleOnly = false; sbCycleAgain = true; return sbCyclePromise; }
+  sbIdleOnly = idle;
   sbCycleRunning = true; sbCycleStartedAt = Date.now();
   const mine = sbCyclePromise = (async function(){
     try{
@@ -7350,15 +7392,17 @@ async function sbCycleOnce(){
   const beforeConfirmation=JSON.stringify([sbErr,sbConfirmedScope,sbConfirmedRecords]);
   sbBusy = true; sbChip();
   try{
-    try{ await sbPush(); }
+    let pushed = false;
+    try{ pushed = await sbPush(); }
     catch(err){
       // PD: ฐาน non-pd_keys มาจาก sbSnap · ถ้าคนอื่นเปลี่ยนฟิลด์นอก pd_keys แล้ว push ล้ม 42501 sbSnap จะเก่าตลอดไป
       // จึงดึงข้อมูลใหม่มา merge (รีเฟรช sbSnap) แล้วลองส่งอีกครั้งเดียว
       if(!(sbIsPermanent(err) && sbRoleForServer()==='pd')) throw err;
       sbApply(await sbPull());
       await sbPush();
+      pushed = true;
     }
-    sbApply(await sbPull());
+    await sbPullSmart(pushed);
     sbErr = '';
     // ตรวจสิทธิ์ของพื้นที่ทำงานส่วนตัวซ้ำทุกรอบ
     //
@@ -7374,6 +7418,7 @@ async function sbCycleOnce(){
     }
     finally{ wsDl.clear(); }
   }catch(err){
+    sbProbeLast = null;   // รอบที่ล้มไม่ว่าจุดไหน บังคับให้รอบถัดไปดึงเต็ม ห้ามข้าม
     sbErr = safeError(err);
     console.warn('[sync]', sbErr);
   }finally{
@@ -7652,7 +7697,7 @@ async function sbBoot(sessionAlreadyChecked){
   }
   if(authSession && !sbPollingStarted){
     sbPollingStarted = true;
-    setInterval(()=>{ if(!document.hidden) sbCycle(); }, SB_POLL_MS);
+    setInterval(()=>{ if(!document.hidden) sbCycle({idle:true}); }, SB_POLL_MS);
     document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) sbCycle(); });
   }
   // เรียกหลัง membership พร้อมแล้วเท่านั้น · ก่อนหน้านี้ยังไม่รู้ว่าผู้ใช้เป็นใคร
